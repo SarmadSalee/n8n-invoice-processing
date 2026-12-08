@@ -1,0 +1,466 @@
+{
+  "name": "Invoice Email Processing",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "mailbox": "invoices@yourcompany.com",
+        "downloadAttachments": true,
+        "options": {
+          "customEmailFolders": [
+            {
+              "mailbox": "INBOX"
+            }
+          ]
+        }
+      },
+      "id": "b1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Invoice Email Trigger",
+      "type": "n8n-nodes-base.emailTrigger",
+      "typeVersion": 1.1,
+      "position": [0, 0],
+      "credentials": {
+        "imap": {
+          "id": "imap-credentials",
+          "name": "IMAP Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const email = $input.first().json;\nconst attachments = email.attachments || [];\nconst text = email.text || email.html || '';\n\nconst invoiceLike = attachments.some(a =>\n  /invoice|receipt|bill|\\.(pdf|png|jpe?g)$/i.test(a.filename || '')\n) || /invoice|receipt|bill no|amount due|total due/i.test(text);\n\nif (!invoiceLike) {\n  return [];\n}\n\nreturn [{\n  json: {\n    subject: email.subject || '',\n    from: email.from?.value?.[0]?.address || email.from?.text || '',\n    fromName: email.from?.value?.[0]?.name || '',\n    date: email.date || new Date().toISOString(),\n    text: text.substring(0, 5000),\n    attachments: attachments.map(a => ({\n      filename: a.filename || '',\n      mimeType: a.mimeType || '',\n      content: a.content,\n      contentDisposition: a.contentDisposition || 'attachment'\n    })),\n    messageId: email.messageId || ''\n  }\n}];"
+      },
+      "id": "b1b2c3d4-0002-4000-8000-000000000002",
+      "name": "Filter Invoice Emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-has-attachment",
+              "leftValue": "={{ $json.attachments.length > 0 }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b1b2c3d4-0003-4000-8000-000000000003",
+      "name": "Has Attachment?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [440, 0]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const email = $input.first().json;\nconst attachment = email.attachments.find(a =>\n  /\\.(pdf|png|jpe?g|tiff?)$/i.test(a.filename || '') ||\n  /invoice|receipt|bill/i.test(a.filename || '')\n) || email.attachments[0];\n\nif (!attachment || !attachment.content) {\n  throw new Error('No readable attachment found');\n}\n\nconst buffer = Buffer.from(attachment.content, attachment.contentDisposition === 'attachment' && typeof attachment.content === 'string' ? 'base64' : 'utf8');\nconst base64 = buffer.toString('base64');\nconst mimeType = attachment.mimeType || 'application/pdf';\nconst isImage = /^image\\//.test(mimeType);\n\nreturn [{\n  json: {\n    ...email,\n    selectedAttachment: {\n      filename: attachment.filename,\n      mimeType,\n      isImage,\n      base64,\n      sizeBytes: buffer.length\n    }\n  }\n}];"
+      },
+      "id": "b1b2c3d4-0004-4000-8000-000000000004",
+      "name": "Extract Attachment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, -100]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.OPENAI_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"gpt-4o\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"You extract structured invoice data from documents. Respond ONLY with JSON: {\\\"vendor\\\": string, \\\"invoice_number\\\": string, \\\"invoice_date\\\": string (YYYY-MM-DD), \\\"due_date\\\": string|null, \\\"currency\\\": string, \\\"subtotal\\\": number|null, \\\"tax\\\": number|null, \\\"total_amount\\\": number|null, \\\"line_items\\\": [{\\\"description\\\": string, \\\"quantity\\\": number|null, \\\"unit_price\\\": number|null, \\\"amount\\\": number|null}], \\\"payment_terms\\\": string|null, \\\"notes\\\": string|null}. Use null for missing fields.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"Extract invoice data from this document. Email subject: {{ $json.subject }}. Email body preview: {{ ($json.text || '').substring(0, 500) }}\"\n        },\n        {\n          \"type\": \"image_url\",\n          \"image_url\": {\n            \"url\": \"data:{{ $json.selectedAttachment.mimeType }};base64,{{ $json.selectedAttachment.base64 }}\"\n          }\n        }\n      ]\n    }\n  ],\n  \"temperature\": 0,\n  \"max_tokens\": 1500,\n  \"response_format\": { \"type\": \"json_object\" }\n}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "b1b2c3d4-0005-4000-8000-000000000005",
+      "name": "AI Read Invoice",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [880, -100],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const ai = $input.first().json;\nconst email = $('Extract Attachment').first().json;\nlet data = {};\ntry {\n  const content = ai.choices?.[0]?.message?.content || '{}';\n  data = JSON.parse(content);\n} catch (e) {\n  data = {};\n}\n\nconst total = data.total_amount ?? data.subtotal ?? null;\nconst hasValidData = data.vendor || data.invoice_number || total != null;\n\nif (!hasValidData) {\n  throw new Error('AI could not extract valid invoice data');\n}\n\nreturn [{\n  json: {\n    vendor: data.vendor || 'Unknown Vendor',\n    invoiceNumber: data.invoice_number || `AUTO-${Date.now()}`,\n    invoiceDate: data.invoice_date || new Date(email.date).toISOString().split('T')[0],\n    dueDate: data.due_date || null,\n    currency: data.currency || 'USD',\n    subtotal: data.subtotal,\n    tax: data.tax,\n    totalAmount: total,\n    lineItems: data.line_items || [],\n    paymentTerms: data.payment_terms || null,\n    notes: data.notes || null,\n    emailFrom: email.from,\n    emailSubject: email.subject,\n    attachmentFilename: email.selectedAttachment.filename,\n    processedAt: new Date().toISOString(),\n    status: 'processed'\n  }\n}];"
+      },
+      "id": "b1b2c3d4-0006-4000-8000-000000000006",
+      "name": "Parse Invoice Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, -100]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "url",
+          "value": "={{ $env.GOOGLE_SHEET_ID }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "url",
+          "value": "={{ $env.GOOGLE_SHEET_NAME || 'Invoices' }}"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Processed At": "={{ $json.processedAt }}",
+            "Vendor": "={{ $json.vendor }}",
+            "Invoice #": "={{ $json.invoiceNumber }}",
+            "Invoice Date": "={{ $json.invoiceDate }}",
+            "Due Date": "={{ $json.dueDate || '' }}",
+            "Currency": "={{ $json.currency }}",
+            "Subtotal": "={{ $json.subtotal ?? '' }}",
+            "Tax": "={{ $json.tax ?? '' }}",
+            "Total Amount": "={{ $json.totalAmount ?? '' }}",
+            "Email From": "={{ $json.emailFrom }}",
+            "Email Subject": "={{ $json.emailSubject }}",
+            "Attachment": "={{ $json.attachmentFilename }}",
+            "Status": "={{ $json.status }}",
+            "Notes": "={{ $json.notes || '' }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "b1b2c3d4-0007-4000-8000-000000000007",
+      "name": "Log to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1320, -100],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "google-sheets-credentials",
+          "name": "Google Sheets Account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SLACK_BOT_TOKEN }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": {{ JSON.stringify($env.SLACK_FINANCE_CHANNEL || '#finance') }},\n  \"text\": \"📄 Invoice processed\",\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": { \"type\": \"plain_text\", \"text\": \"📄 New Invoice Logged\" }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        { \"type\": \"mrkdwn\", \"text\": \"*Vendor:*\\n{{ $json.vendor }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Invoice #:*\\n{{ $json.invoiceNumber }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Date:*\\n{{ $json.invoiceDate }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Due:*\\n{{ $json.dueDate || 'N/A' }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Total:*\\n{{ $json.currency }} {{ $json.totalAmount }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*From:*\\n{{ $json.emailFrom }}\" }\n      ]\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "b1b2c3d4-0008-4000-8000-000000000008",
+      "name": "Notify Finance Team",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1540, -100],
+      "retryOnFail": true,
+      "maxTries": 3
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.OPENAI_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"You classify emails as invoice-related or not. Respond ONLY with JSON: {\\\"is_invoice\\\": boolean, \\\"confidence\\\": number 0-1, \\\"category\\\": \\\"invoice|receipt|statement|other\\\", \\\"reason\\\": string}\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Subject: {{ $json.subject }}\\nFrom: {{ $json.from }}\\nBody: {{ ($json.text || '').substring(0, 800) }}\"\n    }\n  ],\n  \"temperature\": 0,\n  \"response_format\": { \"type\": \"json_object\" }\n}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "b1b2c3d4-0009-4000-8000-000000000009",
+      "name": "Classify Email (No Attachment)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [660, 120],
+      "retryOnFail": true,
+      "maxTries": 2
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const email = $('Filter Invoice Emails').first().json;\nconst classification = $input.first().json;\nlet result = {};\ntry {\n  result = JSON.parse(classification.choices?.[0]?.message?.content || '{}');\n} catch (e) {\n  result = { is_invoice: false, confidence: 0, category: 'other', reason: 'Parse failed' };\n}\n\nif (result.is_invoice && (result.confidence ?? 0) >= 0.7) {\n  return [{\n    json: {\n      ...email,\n      status: 'needs_manual_review',\n      classification: result,\n      processedAt: new Date().toISOString(),\n      vendor: 'Unknown (no attachment)',\n      invoiceNumber: `REVIEW-${Date.now()}`,\n      invoiceDate: new Date(email.date).toISOString().split('T')[0],\n      dueDate: null,\n      currency: 'USD',\n      subtotal: null,\n      tax: null,\n      totalAmount: null,\n      lineItems: [],\n      paymentTerms: null,\n      notes: `AI classified as invoice (${result.category}, confidence ${result.confidence}). Reason: ${result.reason}. No attachment found — manual review required.`\n    }\n  }];\n}\n\nreturn [];"
+      },
+      "id": "b1b2c3d4-0010-4000-8000-000000000010",
+      "name": "Route No-Attachment Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [880, 120]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "url",
+          "value": "={{ $env.GOOGLE_SHEET_ID }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "url",
+          "value": "={{ $env.GOOGLE_SHEET_NAME || 'Invoices' }}"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Processed At": "={{ $json.processedAt }}",
+            "Vendor": "={{ $json.vendor }}",
+            "Invoice #": "={{ $json.invoiceNumber }}",
+            "Invoice Date": "={{ $json.invoiceDate }}",
+            "Due Date": "={{ $json.dueDate || '' }}",
+            "Currency": "={{ $json.currency }}",
+            "Subtotal": "",
+            "Tax": "",
+            "Total Amount": "",
+            "Email From": "={{ $json.from || $json.emailFrom || '' }}",
+            "Email Subject": "={{ $json.subject || $json.emailSubject || '' }}",
+            "Attachment": "",
+            "Status": "={{ $json.status }}",
+            "Notes": "={{ $json.notes }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "b1b2c3d4-0011-4000-8000-000000000011",
+      "name": "Log for Manual Review",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1100, 120],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "google-sheets-credentials",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SLACK_BOT_TOKEN }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": {{ JSON.stringify($env.SLACK_FINANCE_CHANNEL || '#finance') }},\n  \"text\": \"⚠️ Possible invoice without attachment — manual review needed\",\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": { \"type\": \"plain_text\", \"text\": \"⚠️ Manual Review Needed\" }\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*Subject:* {{ $json.subject }}\\n*From:* {{ $json.from }}\\n*Classification:* {{ $('Route No-Attachment Result').first().json.classification?.reason || 'invoice-like' }}\"\n      }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "b1b2c3d4-0012-4000-8000-000000000012",
+      "name": "Alert Manual Review",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, 120]
+    }
+  ],
+  "connections": {
+    "Invoice Email Trigger": {
+      "main": [
+        [
+          {
+            "node": "Filter Invoice Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Invoice Emails": {
+      "main": [
+        [
+          {
+            "node": "Has Attachment?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Attachment?": {
+      "main": [
+        [
+          {
+            "node": "Extract Attachment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Email (No Attachment)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Attachment": {
+      "main": [
+        [
+          {
+            "node": "AI Read Invoice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Read Invoice": {
+      "main": [
+        [
+          {
+            "node": "Parse Invoice Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Invoice Data": {
+      "main": [
+        [
+          {
+            "node": "Log to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Notify Finance Team",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Email (No Attachment)": {
+      "main": [
+        [
+          {
+            "node": "Route No-Attachment Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route No-Attachment Result": {
+      "main": [
+        [
+          {
+            "node": "Log for Manual Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log for Manual Review": {
+      "main": [
+        [
+          {
+            "node": "Alert Manual Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "automation"
+    },
+    {
+      "name": "invoice-processing"
+    },
+    {
+      "name": "n8n"
+    }
+  ]
+}
